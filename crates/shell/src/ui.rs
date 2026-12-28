@@ -144,6 +144,14 @@ pub struct Spot {
     pub pic: Option<String>,
 }
 
+/// Radial volume ring rendered around an app icon sprite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeRing {
+    pub value: f32,
+    pub muted: bool,
+    pub bump: u32,
+}
+
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
 #[derive(Clone)]
 pub struct Sprite {
@@ -154,6 +162,8 @@ pub struct Sprite {
     pub badge: Option<Badge>,
     /// Grows when the pointer comes near.
     pub magnify: bool,
+    /// Optional radial volume ring around the icon.
+    pub ring: Option<VolumeRing>,
 }
 /// What an app wants to say on its icon.
 #[derive(Clone)]
@@ -613,6 +623,32 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 p.fill(q, round, colour);
             }
         }
+    }
+}
+
+/// Paints the radial per-app volume ring centered at `(cx, cy)` around an icon of width `icon_w`.
+pub fn draw_volume_ring(p: &Painter, c: &Palette, cx: f32, cy: f32, icon_w: f32, max_rad: f32, vr: VolumeRing) {
+    let rad = (icon_w * 0.5 + 0.2).min(max_rad);
+    // Subtle contrast backing ring so the arc stays crisp over any wallpaper.
+    let back = c.solid.alpha(if c.dark { 0.45 } else { 0.36 });
+    p.arc(cx, cy, rad, 2.8, 0.0, 1.0, back);
+    if vr.muted || vr.value <= 0.001 {
+        // Muted / 0%: delicate dashed ring + crisp mini mute badge.
+        for i in 0..12 {
+            let t0 = i as f32 / 12.0;
+            p.arc(cx, cy, rad, 1.5, t0, t0 + 0.045, c.warn.alpha(0.55));
+        }
+        let (bx, by) = (cx + rad * 0.71, cy + rad * 0.71);
+        p.circle(bx, by, 4.2, c.solid);
+        p.arc(bx, by, 3.8, 1.1, 0.0, 1.0, c.warn);
+        p.line((bx - 1.8, by - 1.8), (bx + 1.8, by + 1.8), 1.2, c.warn);
+    } else {
+        let track = if c.dark { c.text.alpha(0.14) } else { c.track };
+        let col = if vr.value >= 0.999 { c.accent.mix(c.text, 0.20) } else { c.accent };
+        // Track + soft luminous bloom + razor-sharp primary arc.
+        p.arc(cx, cy, rad, 1.65, 0.0, 1.0, track);
+        p.arc(cx, cy, rad, 3.6, 0.0, vr.value, col.alpha(0.20));
+        p.arc(cx, cy, rad, 1.75, 0.0, vr.value, col);
     }
 }
 

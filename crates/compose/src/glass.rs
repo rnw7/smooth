@@ -200,6 +200,11 @@ impl Glass {
         })
     }
 
+    /// Adjusts the drop shadow intensity (e.g. lighter shadow for small floating micro-pills).
+    pub fn shadow_opacity(&self, opacity: f32) -> Result<()> {
+        self.shadow.SetOpacity(opacity)
+    }
+
     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so
     /// without this the text underneath would shine through. Call it before `style`.
     pub fn over(&self) -> Result<()> {

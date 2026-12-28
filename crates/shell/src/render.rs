@@ -198,7 +198,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "home" | "player" => {
             st.apps.iter_mut().find(|a| a.id == "MSEdge")?.target = r"C:\Apps\msedge.exe".into();
-            st.sound.sessions.push(os::audio::Session { exe: r"C:\Apps\msedge.exe".into(), volume: 0.65, muted: false, playing: true });
+            st.sound.sessions.push(os::audio::Session { exe: r"C:\Apps\msedge.exe".into(), pids: vec![], ancestors: vec![], volume: 0.65, muted: false, playing: true });
             if name == "player" {
                 What::Player
             } else {
@@ -500,6 +500,21 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "tip" => What::Tip("Visual Studio Code".into()),
         "tip-status" => What::Tip(views::bar::status(st).join(" · ")),
+        "app-volume" | "app-volume-muted" => {
+            let muted = name == "app-volume-muted";
+            let vol = if muted { 0.0 } else { 0.72 };
+            st.app_volume =
+                Some(AppVolumeRing { id: "MSEdge".into(), exe: String::new(), volume: vol, shown: smooth_motion::Animated::new(vol), muted, bump: 0, until: Instant::now() + Duration::from_secs(60) });
+            return Some(vec![]);
+        }
+        s if s.starts_with("app-volume:") => {
+            let pct: u8 = s["app-volume:".len()..].parse().ok()?;
+            let vol = (pct.min(100) as f32) / 100.0;
+            let muted = pct == 0;
+            st.app_volume =
+                Some(AppVolumeRing { id: "MSEdge".into(), exe: String::new(), volume: vol, shown: smooth_motion::Animated::new(vol), muted, bump: 0, until: Instant::now() + Duration::from_secs(60) });
+            return Some(vec![]);
+        }
         "welcome0" => What::Welcome(0),
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
@@ -802,7 +817,13 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
         }
         // As on the screen, where a dot goes beneath those before it.
         for s in out.sprites.iter().rev() {
-            draw_sprite(p, &st.pal, &s.draw, s.r);
+            if let Some(vr) = s.ring {
+                let inner = s.r.center(s.r.w * 0.62, s.r.h * 0.62);
+                draw_sprite(p, &st.pal, &s.draw, inner);
+                draw_volume_ring(p, &st.pal, s.r.cx(), s.r.cy(), s.r.w, s.r.w * 0.5 + 4.0, vr);
+            } else {
+                draw_sprite(p, &st.pal, &s.draw, s.r);
+            }
             if let Some(b) = &s.badge {
                 b.draw(p, b.place(s.r));
             }
@@ -907,12 +928,28 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
                     Edge::Top | Edge::Left => (0.0, 0.0),
                 };
                 let sunk = edge.inward(if whole { -layout::sink(st) } else { 0.0 });
+                let mut ring_spot: Option<Rect> = None;
                 for (i, r) in &all {
                     let (r, what) = (r.offset(cut.0 + sunk.0, cut.1 + sunk.1), What::Island(*i));
                     if !whole || edge.turn((r.w, r.h)).1 > views::bar::PILL_H {
                         glass(p, st, r, views::radius(st, &what, (r.w, r.h)));
                     }
-                    view(p, st, ctx, &what, r, 0.0);
+                    let out = view(p, st, ctx, &what, r, 0.0);
+                    if *i == Island::Apps {
+                        if let Some(v) = &st.app_volume {
+                            if let Some(sp) = out.sprites.iter().find(|s| s.key == v.id) {
+                                ring_spot = Some(sp.r.offset(r.x, r.y));
+                            }
+                        }
+                    }
+                }
+                if let (Some(v), Some(from)) = (&st.app_volume, ring_spot) {
+                    let pct = if v.muted { 0 } else { (v.volume * 100.0).round() as u8 };
+                    let tip = What::AppVolume { name: st.app_name(&v.id), volume: pct, muted: v.muted };
+                    let ts = views::size(st, sh, ctx, &tip);
+                    let tr = rect((from.cx() - ts.0 / 2.0).round(), (from.y - ts.1 - 11.0).round(), ts.0, ts.1);
+                    glass(p, st, tr, views::radius(st, &tip, (tr.w, tr.h)));
+                    view(p, st, ctx, &tip, tr, 0.0);
                 }
                 if let Some((r, what)) = &beside {
                     let r = r.offset(cut.0, cut.1);
@@ -1049,7 +1086,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sources: 3,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
-    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
+    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), pids: vec![], ancestors: vec![], volume, muted, playing: true };
     st.sound = os::audio::Sound {
         volume: 0.62,
         muted: false,

@@ -421,6 +421,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.middle_click_closes",
             "bar.several",
             "bar.wheel",
+            "bar.volume_pill",
             "bar.marks",
             "bar.recent",
             "bar.titles",
@@ -922,6 +923,9 @@ fn apps(l: &mut List) {
         l.toggle(tr("Titles next to the icons"), tr("While there is room for them"), cfg.bar.titles, |c| c.bar.titles ^= true);
     }
     l.pick(tr("Scrolling over an app"), "", picks!(cfg.bar.wheel, bar.wheel; tr("Off") => Wheel::Nothing, tr("Its windows") => Wheel::Windows, tr("Volume") => Wheel::Volume));
+    if cfg.bar.wheel == Wheel::Volume {
+        l.toggle(tr("Show volume pill"), tr("Shows the app name and percentage above the icon while scrolling"), cfg.bar.volume_pill, |c| c.bar.volume_pill ^= true);
+    }
     let n = cfg.bar.recent;
     l.amount(tr("Recently used apps"), &n.to_string(), n as f32 / Bar::RECENT_MAX as f32, Slide::Recent);
     l.toggle(tr("Recycle Bin"), tr("Behind the apps, to drop files on"), cfg.bar.recycle_bin, |c| c.bar.recycle_bin ^= true);

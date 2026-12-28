@@ -570,7 +570,7 @@ fn desks(f: &mut Flow, st: &State) {
             if st.cfg.bar.desktops == Desks::Dots {
                 let (w, col) = if on { (20.0, c.accent) } else { (7.0, c.faint) };
                 // It keeps its identity, so it stretches when it becomes the one that is shown.
-                return ui.out.sprites.push(Sprite { key: format!("desk:{}", d.id), r: cell(r, edge, w, 7.0), draw: Drawn::Dot(col), badge: None, magnify: false });
+                return ui.out.sprites.push(Sprite { key: format!("desk:{}", d.id), r: cell(r, edge, w, 7.0), draw: Drawn::Dot(col), badge: None, magnify: false, ring: None });
             }
             if on {
                 ui.p.fill(r.center(22.0, 22.0), 11.0, c.accent);
@@ -1036,7 +1036,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 StartButton::Picture => st.cfg.bar.icons.get(START).and_then(|p| st.icon(p)).map_or(Drawn::Mark, |b| Drawn::Icon(b, 1.0)),
                 _ => Drawn::Mark,
             };
-            ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw, badge: None, magnify: true });
+            ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw, badge: None, magnify: true, ring: None });
             let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
             s.alt = Act::Open(What::Menu(Menu::System));
             s.pic = Some(START.into());
@@ -1074,11 +1074,13 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 _ => String::new(),
             };
             let icon = place(r, icon, edge);
+            let ring = st.app_volume.as_ref().filter(|v| v.id == t.id).map(|v| VolumeRing { value: v.shown.value(std::time::Instant::now()), muted: v.muted, bump: v.bump });
+            let opacity = if ring.is_some_and(|r| r.muted) { 0.50 } else { 1.0 };
             let draw = match st.app_icon(&t.id) {
-                Some(b) => Drawn::Icon(b, 1.0),
+                Some(b) => Drawn::Icon(b, opacity),
                 None => Drawn::Letter(name),
             };
-            ui.out.sprites.push(Sprite { key: key.clone(), r: icon, draw, badge, magnify: true });
+            ui.out.sprites.push(Sprite { key: key.clone(), r: icon, draw, badge, magnify: true, ring });
             if alert {
                 ui.p.fill(cell(r, edge, 36.0, 34.0), 11.0, c.warn.alpha(0.22));
             }
@@ -1092,11 +1094,11 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 };
                 let mut line = |key: String, w, col| {
                     let from = if edge.upright() { icon.bottom() - w } else { icon.x };
-                    ui.out.sprites.push(Sprite { key, r: mark(r, edge, from, w), draw: Drawn::Dot(col), badge: None, magnify: false })
+                    ui.out.sprites.push(Sprite { key, r: mark(r, edge, from, w), draw: Drawn::Dot(col), badge: None, magnify: false, ring: None })
                 };
                 line(format!("dot:{key}"), (icon.w * p.percent as f32 / 100.0).max(4.0), col);
                 line(format!("line:{key}"), icon.w, c.faint.alpha(c.faint.a * 0.6));
-            } else if !t.windows.is_empty() && (alert || st.cfg.bar.marks != Marks::None) {
+            } else if !t.windows.is_empty() && ring.is_none() && (alert || st.cfg.bar.marks != Marks::None) {
                 let lines = st.cfg.bar.marks == Marks::Lines;
                 let w = match t.windows.len() {
                     _ if lines => icon.w * if on || alert { 1.0 } else { 0.6 },
@@ -1111,7 +1113,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     c.faint
                 };
-                ui.out.sprites.push(Sprite { key: format!("dot:{key}"), r: mark(r, edge, edge.turn(r.center_point()).0 - w / 2.0, w), draw: Drawn::Dot(col), badge: None, magnify: false });
+                ui.out.sprites.push(Sprite { key: format!("dot:{key}"), r: mark(r, edge, edge.turn(r.center_point()).0 - w / 2.0, w), draw: Drawn::Dot(col), badge: None, magnify: false, ring: None });
             }
         });
     }

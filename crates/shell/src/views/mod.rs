@@ -83,6 +83,13 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
         What::Note => tr("Notifications").into(),
+        What::AppVolume { name, volume, muted } => {
+            if *muted {
+                format!("{name}: {}", tr("Muted"))
+            } else {
+                format!("{name}: {}", smooth_core::i18n::percent(*volume as u32))
+            }
+        }
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -124,7 +131,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(Menu::Keyboard) => VIEW | KEYBOARD,
         What::Menu(Menu::Desktops) => VIEW | APPS,
         What::Menu(_) => VIEW,
-        What::Tip(_) => 0,
+        What::Tip(_) | What::AppVolume { .. } => 0,
         What::Note => NOTES | ICONS,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
     }
@@ -194,6 +201,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         What::Tip(_) => ("tip".into(), String::new()),
+        What::AppVolume { .. } => ("app_volume".into(), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -219,6 +227,12 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Note => note::size(st, sh),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::AppVolume { name, .. } => {
+            let nw = sh.measure(name, 12.0, 500, None).0.min(140.0).ceil();
+            let pw = sh.measure("100%", 12.5, 600, None).0.ceil() + 2.0;
+            // Left pad + icon + gap + name + gap + fixed pct + right pad.
+            (10.0 + 15.0 + 5.0 + nw + 7.0 + pw + 11.0, 28.0)
+        }
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
@@ -226,7 +240,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
 
 /// Whether one simply takes the place of the other, as colours under a moving pointer do.
 pub fn flows(a: &What, b: &What) -> bool {
-    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
+    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some()) || matches!((a, b), (What::AppVolume { .. }, What::AppVolume { .. }))
 }
 /// A tip that names a colour shows it too.
 fn swatch(t: &str) -> Option<smooth_core::color::Color> {
@@ -240,6 +254,7 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
+        What::AppVolume { .. } => h / 2.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
         _ => 28.0,
     };
@@ -270,6 +285,30 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 ui.p.fill(a.cut_left(16.0).center(16.0, 16.0), 5.0, c);
             }
             ui.center(t, a.inset(6.0, 0.0), 12.5, 400, ui.c.text)
+        }
+        What::AppVolume { name, volume, muted } => {
+            let c = ui.c;
+            let mut a = ui.p.area();
+            a.cut_left(10.0);
+            a.cut_right(11.0);
+            let glyph = if *muted || *volume == 0 {
+                crate::ui::g::MUTE
+            } else if *volume <= 33 {
+                crate::ui::g::VOLUME[1]
+            } else if *volume <= 66 {
+                crate::ui::g::VOLUME[2]
+            } else {
+                crate::ui::g::VOLUME[3]
+            };
+            let col = if *muted { c.dim } else { c.text };
+            ui.p.icon(glyph, a.cut_left(15.0), 12.5, col);
+            a.cut_left(5.0);
+            let pct = smooth_core::i18n::percent(*volume as u32);
+            let pw = ui.p.shared().measure("100%", 12.5, 600, None).0.ceil() + 2.0;
+            let pr = a.cut_right(pw);
+            a.cut_right(7.0);
+            ui.text(name, a, 12.0, 500, c.dim);
+            ui.p.text(&pct, pr, Ui::style(12.5, 600, col, smooth_compose::Align::Right));
         }
         What::Settings(p) => settings::draw(ui, *p),
         What::Welcome(n) => welcome::draw(ui, *n),
@@ -332,5 +371,10 @@ mod tests {
         assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
         st.track.as_mut().unwrap().position = 1.5;
         assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
+        // App volume micro-pill updates in place on every scroll tick (zero flicker).
+        let v1 = What::AppVolume { name: "Zen".into(), volume: 80, muted: false };
+        let v2 = What::AppVolume { name: "Zen".into(), volume: 75, muted: false };
+        assert_eq!(change(&key(&st, &v1, 0), &key(&st, &v2, 0)), Change::InPlace);
+        assert!(flows(&v1, &v2));
     }
 }

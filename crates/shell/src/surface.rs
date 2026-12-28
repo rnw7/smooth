@@ -1,7 +1,7 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Act, Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::ui::{draw_sprite, draw_volume_ring, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
@@ -47,6 +47,13 @@ fn tile(k: f32) -> f32 {
 const PUSHED: f32 = 0.3;
 /// How wide the edge is that a list can be dragged by.
 const GRIP: f32 = 8.0;
+
+/// Exact physical-pixel layout of the volume ring layer around an icon rect `r`,
+/// guaranteeing `(0.0, 0.0)` center offset at every DPI scale.
+fn ring_layout(r: Rect, k: f32) -> (f32, f32, f32, f32) {
+    let pad = (6.0 * k).round();
+    (-pad, -pad, r.w + pad * 2.0, r.h + pad * 2.0)
+}
 
 pub fn px(r: Rect, k: f32) -> Rect {
     let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -402,6 +409,8 @@ impl Body {
 struct Live {
     sprite: Sprite,
     pic: Option<(ContainerVisual, Layer)>,
+    ring: Option<Layer>,
+    ringed: bool,
     dot: Option<Frame>,
     /// On the picture, and a part of it, so it grows and hops along. Painted apart, for it reaches over the edge.
     badge: Option<Layer>,
@@ -755,7 +764,7 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None, badge: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, ring: None, ringed: false, dot: None, badge: None });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -809,6 +818,56 @@ impl Page {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
+                    // Radial per-app volume ring around the icon, magnifying and gliding in lockstep.
+                    match s.ring {
+                        Some(vr) => {
+                            let (ox, oy, rwp, rhp) = ring_layout(r, k);
+                            let (rw, rh) = (rwp / k, rhp / k);
+                            let entering = live.ring.is_none();
+                            if entering {
+                                let rl = cx.gfx.layer()?;
+                                holder.Children()?.InsertAtTop(&rl.visual)?;
+                                rl.visual.SetOffset(Vector3 { X: ox, Y: oy, Z: 0.0 })?;
+                                rl.visual.SetSize(Vector2 { X: rwp, Y: rhp })?;
+                                rl.visual.SetCenterPoint(Vector3 { X: rwp / 2.0, Y: rhp / 2.0, Z: 0.0 })?;
+                                fade(&rl.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                                scale(&rl.visual, Some(0.82), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                                live.ring = Some(rl);
+                            }
+                            if !live.ringed {
+                                l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                                scale(&l.visual, None, 0.62, cx.motion.feedback(), Duration::ZERO)?;
+                                live.ringed = true;
+                            }
+                            let rl = live.ring.as_ref().unwrap();
+                            if entering || live.sprite.ring != s.ring || live.sprite.r.w != s.r.w || rl.stale() {
+                                let more = if s.magnify { 2.0 } else { 1.0 };
+                                rl.paint(rw, rh, k * more, |p| {
+                                    let a = p.area();
+                                    draw_volume_ring(p, &cx.st.pal, a.cx(), a.cy(), s.r.w, a.w * 0.5 - 2.4, vr);
+                                })?;
+                                rl.stretch()?;
+                                rl.visual.SetSize(Vector2 { X: rwp, Y: rhp })?;
+                                rl.visual.SetOffset(Vector3 { X: ox, Y: oy, Z: 0.0 })?;
+                                rl.visual.SetCenterPoint(Vector3 { X: rwp / 2.0, Y: rhp / 2.0, Z: 0.0 })?;
+                            }
+                            if !entering && !cx.motion.reduced && cx.motion.style != smooth_motion::Style::Calm && live.sprite.ring.is_some_and(|old| old.bump != vr.bump) {
+                                scale(&rl.visual, Some(1.06), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                            }
+                        }
+                        None => {
+                            if let Some(rl) = live.ring.take() {
+                                let out = cx.motion.content_out();
+                                fade(&rl.visual, None, 0.0, out, Duration::ZERO)?;
+                                zoom(&rl.visual, None, 0.84, out)?;
+                                self.gone.push((holder.clone(), rl.visual.cast()?, Instant::now() + out));
+                            }
+                            if live.ringed {
+                                scale(&l.visual, None, 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                                live.ringed = false;
+                            }
+                        }
+                    }
                 }
             }
             live.wear(cx, s)?;
@@ -855,14 +914,16 @@ impl Page {
 
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
-        let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
+        let Some(live) = self.sprites.get(key) else { return Ok(()) };
+        let Some((_, l)) = live.pic.as_ref() else { return Ok(()) };
+        let rest = if live.ringed { 0.62 } else { 1.0 };
         let up = |by: f32| cx.st.cfg.bar.edge.inward(by * cx.scale);
         let v: Visual = l.visual.cast()?;
         match p {
             _ if cx.motion.reduced => Ok(()),
-            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
-            Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
-            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
+            Poke::Down => scale(&v, None, rest * 0.8, cx.motion.feedback(), Duration::ZERO),
+            Poke::Up => scale(&v, None, rest, cx.motion.bounce(), Duration::ZERO),
+            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, rest, cx.motion.bounce(), Duration::ZERO),
             // A smaller hop takes less time.
             Poke::Hop(high) => play::hop(&v, up(high), cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
             Poke::Dip => play::dip(&v, up(-7.0), cx.motion.bounce()),
@@ -1188,6 +1249,9 @@ impl Surface {
             glass.over()?;
         }
         glass.style(style, &cx.st.pal)?;
+        if matches!(what, What::AppVolume { .. }) {
+            glass.shadow_opacity(0.30)?;
+        }
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what, cx.ctx.monitor), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -1346,7 +1410,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn ring_skips_glide_when_live_thumbnails_are_present() {
         let s = Some(Spring::new(18.0, 0.9));
@@ -1354,5 +1417,16 @@ mod tests {
         assert_eq!(ring_spring(s, true), None);
         assert_eq!(ring_spring(None, false), None);
         assert_eq!(ring_spring(None, true), None);
+    }
+    #[test]
+    fn volume_ring_is_concentric_with_icon_at_every_scale() {
+        for k in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for icon in [16.0_f32, 22.0, 26.0, 32.0] {
+                let r = px(rect(10.0, 6.0, icon, icon), k);
+                let (ox, oy, rw, rh) = ring_layout(r, k);
+                assert_eq!(ox + rw / 2.0, r.w / 2.0, "x center mismatch at k={k}, icon={icon}");
+                assert_eq!(oy + rh / 2.0, r.h / 2.0, "y center mismatch at k={k}, icon={icon}");
+            }
+        }
     }
 }

@@ -416,6 +416,7 @@ impl App {
         }
         let was = std::mem::replace(&mut self.hover, hit);
         self.media_keys();
+        self.turned = 0;
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
@@ -435,6 +436,9 @@ impl App {
             }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at, self.motion);
+            }
+            if over_apps {
+                let _ = self.to.audio.send(audio::Cmd::Sessions);
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
@@ -518,6 +522,17 @@ impl App {
     /// Tooltips, and pictures of an app's windows when pointing at it.
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
+        // If the pointer moved off the app currently showing a volume ring, let the ring settle and leave sooner.
+        if let Some(v) = &mut self.st.app_volume {
+            let still_on_ring = spot.as_ref().and_then(|s| s.0.app()).is_some_and(|id| id == &v.id) && matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+            if !still_on_ring {
+                let soon = Instant::now() + Duration::from_millis(380);
+                if v.until > soon {
+                    v.until = soon;
+                    self.later(Tick::AppVolumeHide, 380);
+                }
+            }
+        }
         if self.dropping {
             let to = hit.zip(spot).and_then(|((w, slot, _), s)| reach(&self.st, self.screens[self.index(w)?].m.id, slot, &s.0));
             if to.is_some() {
@@ -1124,13 +1139,13 @@ impl App {
                 return;
             }
         }
-        let act = place.filter(|_| matches!(slot, Slot::Bar(_))).and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| &s.act);
-        match act {
+        let spot = place.filter(|_| matches!(slot, Slot::Bar(_))).and_then(|p| self.screens[n].spot(slot, p));
+        match spot {
             // The program may turn something itself while the pointer is on its icon.
-            Some(Act::Tray(_)) => return,
-            Some(act) if act.app().is_some() && self.st.cfg.bar.wheel != Wheel::Nothing => {
-                let (id, monitor) = (act.app().cloned().unwrap_or_default(), self.screens[n].m.id);
-                return self.wheel_over(id, monitor, turn.delta);
+            Some((s, _)) if matches!(s.act, Act::Tray(_)) => return,
+            Some((s, r)) if s.act.app().is_some() && self.st.cfg.bar.wheel != Wheel::Nothing => {
+                let (id, monitor, from) = (s.act.app().cloned().unwrap_or_default(), self.screens[n].m.id, r);
+                return self.wheel_over(id, monitor, from, turn.delta);
             }
             _ => {}
         }
@@ -1184,7 +1199,7 @@ impl App {
         }
     }
     /// The wheel over an app of the bar.
-    fn wheel_over(&mut self, id: String, monitor: isize, delta: i32) {
+    fn wheel_over(&mut self, id: String, monitor: isize, from: Rect, delta: i32) {
         let notch = if self.st.cfg.bar.wheel == Wheel::Windows { 120 } else { 60 };
         self.turned += delta;
         let steps = self.turned / notch;
@@ -1194,9 +1209,7 @@ impl App {
             return;
         }
         if self.st.cfg.bar.wheel == Wheel::Volume {
-            if let Some(w) = self.st.wins.iter().find(|w| w.hwnd == all[0]) {
-                let _ = self.to.audio.send(audio::Cmd::SessionStep(w.exe.clone(), steps));
-            }
+            self.app_volume_step(&id, steps, monitor, from);
             return;
         }
         // A window takes a moment to come forward, and a touchpad does not wait for it.
@@ -1254,6 +1267,68 @@ impl App {
         self.st.hush();
         self.st.light = Some((percent as f32 / 100.0, Instant::now() + LEVEL));
         self.dirty |= topic::PILL;
+    }
+
+    /// Adjust one open app's Windows audio session volume by `steps` (each step = 2.5%, one wheel notch = 5%).
+    pub fn app_volume_step(&mut self, id: &str, steps: i32, monitor: isize, from: Rect) {
+        let Some((session, exes)) = self.st.app_audio(id).map(|(s, exes)| (s.clone(), exes)) else {
+            // Refresh sessions once in case the app just started playing while the cursor was already on the bar,
+            // and replay this scroll notch automatically as soon as the sound thread answers.
+            self.pending_app_scroll = Some((id.into(), steps, monitor, from, Instant::now()));
+            let _ = self.to.audio.send(audio::Cmd::Sessions);
+            return;
+        };
+        self.pending_app_scroll = None;
+        let now = Instant::now();
+        let cur = if session.muted { 0.0 } else { session.volume.clamp(0.0, 1.0) };
+        let base = if session.muted && steps > 0 { session.volume.clamp(0.0, 1.0) } else { cur };
+        let next = (((base * 100.0).round() + steps as f32 * 2.5).clamp(0.0, 100.0)) / 100.0;
+        let muted = next <= 0.001;
+        let at_limit = (steps > 0 && cur >= 0.999 && !session.muted) || (steps < 0 && (cur <= 0.001 || session.muted));
+
+        let exe = session.exe.clone();
+        for s in self.st.sound.sessions.iter_mut().filter(|s| exes.iter().any(|e| s.exe.eq_ignore_ascii_case(e))) {
+            s.volume = next;
+            s.muted = muted;
+        }
+        let _ = self.to.audio.send(audio::Cmd::SessionsVolume(exes, next));
+
+        let spring = self.motion.feedback().map(|s| smooth_motion::Spring::new(s.omega.max(26.0), 0.95));
+        let until = now + Duration::from_millis(1000);
+        match &mut self.st.app_volume {
+            Some(v) if v.id == id => {
+                v.exe = exe;
+                v.volume = next;
+                v.muted = muted;
+                v.until = until;
+                if at_limit {
+                    v.bump = v.bump.wrapping_add(1);
+                }
+                v.shown.go(now, if muted { 0.0 } else { next }, spring);
+            }
+            slot => {
+                let mut shown = smooth_motion::Animated::new(cur);
+                shown.go(now, if muted { 0.0 } else { next }, spring);
+                *slot = Some(AppVolumeRing { id: id.into(), exe, volume: next, shown, muted, bump: if at_limit { 1 } else { 0 }, until });
+            }
+        }
+
+        // Clear any hovering window preview so the micro-pill sits cleanly above the icon.
+        if self.soft && matches!(self.panel(), Some(What::Windows(_))) {
+            self.close(false);
+        }
+        self.cancel(Tick::Tip);
+        if self.st.cfg.bar.volume_pill {
+            let pct = if muted { 0 } else { (next * 100.0).round() as u8 };
+            self.shown.tip = Some(Panel { what: What::AppVolume { name: self.st.app_name(id), volume: pct, muted }, monitor, from });
+        } else if matches!(self.shown.tip.as_ref().map(|p| &p.what), Some(What::AppVolume { .. })) {
+            self.shown.tip = None;
+        }
+        if self.st.app_volume.as_ref().is_some_and(|v| !v.shown.settled(now)) {
+            self.later(Tick::AppVolumeAnim, 16);
+        }
+        self.later(Tick::AppVolumeHide, 1000);
+        self.dirty |= topic::APPS | topic::SOUND | topic::VIEW;
     }
 
     // Text.

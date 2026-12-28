@@ -142,6 +142,10 @@ pub enum Tick {
     Start,
     /// Has a program done something about the click on its message?
     Answer,
+    /// Animate the per-app scroll volume ring arc.
+    AppVolumeAnim,
+    /// Dismiss the per-app scroll volume ring after scrolling stops.
+    AppVolumeHide,
 }
 
 struct TrayMenu {
@@ -321,6 +325,8 @@ pub struct App {
     pub steps: smooth_core::wheel::Steps,
     /// The window the wheel went to last, and when.
     pub flipped: Option<(isize, Instant)>,
+    /// Deferred scroll step while waiting for an on-demand Windows audio session refresh.
+    pub pending_app_scroll: Option<(String, i32, isize, Rect, Instant)>,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
@@ -515,6 +521,7 @@ impl App {
             turned: 0,
             steps: Default::default(),
             flipped: None,
+            pending_app_scroll: None,
             grab: crate::input::Grab::None,
             focus_tray: false,
             focus: None,
@@ -1023,6 +1030,30 @@ impl App {
                 if let Some((monitor, width)) = self.over_music() {
                     self.st.keys = Some(Keys { monitor, width, hold: false });
                     self.dirty |= topic::PILL;
+                }
+            }
+            Tick::AppVolumeAnim => {
+                if let Some(v) = &self.st.app_volume {
+                    self.dirty |= topic::APPS;
+                    if !v.shown.settled(Instant::now()) {
+                        self.later(Tick::AppVolumeAnim, 16);
+                    }
+                }
+            }
+            Tick::AppVolumeHide => {
+                if let Some(v) = &self.st.app_volume {
+                    let now = Instant::now();
+                    if now < v.until {
+                        let left = (v.until - now).as_millis().max(1) as u64;
+                        self.later(Tick::AppVolumeHide, left);
+                    } else {
+                        self.st.app_volume = None;
+                        if matches!(self.shown.tip.as_ref().map(|p| &p.what), Some(What::AppVolume { .. })) {
+                            self.shown.tip = None;
+                            self.dirty |= topic::VIEW;
+                        }
+                        self.dirty |= topic::APPS;
+                    }
                 }
             }
             Tick::Unhover => {
@@ -1623,6 +1654,11 @@ impl App {
                 if louder.is_some() {
                     self.volume_shown();
                     self.st.louder = louder;
+                }
+                if let Some((id, steps, mon, from, at)) = self.pending_app_scroll.take() {
+                    if at.elapsed() < Duration::from_millis(300) && self.st.app_audio(&id).is_some() {
+                        self.app_volume_step(&id, steps, mon, from);
+                    }
                 }
             }
             // One connection is reported many times.

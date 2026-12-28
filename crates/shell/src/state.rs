@@ -57,6 +57,12 @@ pub enum What {
     Tip(String),
     /// A notification on a card in a corner of the screen.
     Note,
+    /// Floating micro-pill showing an app's volume while scrolling its taskbar icon.
+    AppVolume {
+        name: String,
+        volume: u8,
+        muted: bool,
+    },
     Settings(Page),
     Welcome(u8),
 }
@@ -597,6 +603,18 @@ impl TrayDrag {
     }
 }
 
+/// Radial volume ring shown around a taskbar app icon while adjusting its volume with the wheel.
+#[derive(Clone, Debug)]
+pub struct AppVolumeRing {
+    pub id: String,
+    pub exe: String,
+    pub volume: f32,
+    pub shown: smooth_motion::Animated,
+    pub muted: bool,
+    pub bump: u32,
+    pub until: Instant,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -717,6 +735,7 @@ pub struct State {
     pub keys: Option<Keys>,
     /// How bright the panel is in percent, if Windows tells.
     pub bright: Option<u8>,
+    pub app_volume: Option<AppVolumeRing>,
     pub tray: Vec<os::tray::Icon>,
     pub tray_drag: Option<TrayDrag>,
 
@@ -920,6 +939,7 @@ impl State {
             hint: None,
             keys: None,
             bright: None,
+            app_volume: None,
             tray: vec![],
             tray_drag: None,
             weather: None,
@@ -1164,6 +1184,64 @@ impl State {
     /// The profile of a browser that a button stands for, if it is one without a shortcut on the taskbar.
     pub fn profile(&self, id: &str) -> Option<&Profile> {
         self.profiles.get(id).or_else(|| self.cfg.bar.profiles.get(id))
+    }
+    /// All Windows audio sessions belonging to an open taskbar app (exact exe, process tree, or app folder).
+    /// Returns the primary session (preferring one that is playing) plus every matched executable path.
+    pub fn app_audio(&self, id: &str) -> Option<(&os::audio::Session, Vec<String>)> {
+        let task = self.tasks.iter().find(|t| t.id == id && !t.windows.is_empty())?;
+        let wins: Vec<&os::wins::Win> = task.windows.iter().filter_map(|&h| self.wins.iter().find(|w| w.hwnd == h)).collect();
+        if wins.is_empty() {
+            return None;
+        }
+        let app = self.app(id);
+        let app_target = app.map(|a| a.target.as_str()).filter(|t| !t.is_empty());
+        let app_place = app.map(|a| a.place.as_str()).filter(|p| !p.is_empty() && !is_generic_dir(p));
+
+        // Tier 1: exact exe match (window exe or installed shortcut target).
+        let exact = |exe: &str| !exe.is_empty() && (wins.iter().any(|w| !w.exe.is_empty() && w.exe.eq_ignore_ascii_case(exe)) || app_target.is_some_and(|t| t.eq_ignore_ascii_case(exe)));
+
+        // Tier 2: shared process tree (parent/child/sibling under the same non-system app root).
+        let tree = os::util::process_tree();
+        let mut win_ancestors: Vec<u32> = Vec::new();
+        for w in &wins {
+            if w.pid > 0 {
+                for a in os::util::process_ancestors(w.pid, &tree) {
+                    if !win_ancestors.contains(&a) {
+                        win_ancestors.push(a);
+                    }
+                }
+            }
+        }
+        let same_tree = |s: &os::audio::Session| !s.exe.is_empty() && (s.pids.iter().any(|p| win_ancestors.contains(p)) || s.ancestors.iter().any(|a| win_ancestors.contains(a)));
+
+        // Tier 3: same specific application install folder (for detached helpers like CEF/audio engines).
+        let win_roots: Vec<String> = wins.iter().filter_map(|w| app_install_root(&w.exe)).chain(app_target.and_then(app_install_root)).collect();
+        let same_folder = |exe: &str| {
+            if exe.is_empty() {
+                return false;
+            }
+            if let Some(place) = app_place {
+                if path_under(exe, place) {
+                    return true;
+                }
+            }
+            app_install_root(exe).is_some_and(|r| win_roots.iter().any(|wr| wr.eq_ignore_ascii_case(&r)))
+        };
+
+        let mut matched: Vec<&os::audio::Session> = self.sound.sessions.iter().filter(|s| exact(&s.exe) || same_tree(s) || same_folder(&s.exe)).collect();
+        if matched.is_empty() {
+            return None;
+        }
+        // Prefer actively playing sessions, then exact exe matches.
+        matched.sort_by_key(|s| (!s.playing, !exact(&s.exe)));
+        let primary = matched[0];
+        let mut exes: Vec<String> = Vec::new();
+        for s in matched {
+            if !exes.iter().any(|e| e.eq_ignore_ascii_case(&s.exe)) {
+                exes.push(s.exe.clone());
+            }
+        }
+        Some((primary, exes))
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
@@ -1495,6 +1573,67 @@ impl State {
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
+}
+
+fn normalize_path(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn path_under(path: &str, dir: &str) -> bool {
+    let p = normalize_path(path);
+    let d = normalize_path(dir);
+    !d.is_empty() && p.starts_with(&d) && p.as_bytes().get(d.len()) == Some(&b'\\')
+}
+
+fn is_generic_dir(dir: &str) -> bool {
+    let d = normalize_path(dir);
+    let parts: Vec<&str> = d.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        return true;
+    }
+    matches!(parts.get(1).copied(), Some("windows" | "program files" | "program files (x86)") if parts.len() == 2)
+        || (parts.len() == 3 && parts[1] == "windows")
+        || (parts.len() == 4 && parts[1] == "users" && parts[3] == "appdata")
+        || (parts.len() == 5 && parts[1] == "users" && parts[3] == "appdata" && matches!(parts[4], "local" | "roaming" | "locallow"))
+        || (parts.len() == 6 && parts[1] == "users" && parts[3] == "appdata" && parts[4] == "local" && parts[5] == "programs")
+}
+
+/// Top-level app installation directory for an executable (e.g. `c:\program files (x86)\steam`),
+/// returning `None` for shared Windows/system locations where different apps sit side-by-side.
+fn app_install_root(exe: &str) -> Option<String> {
+    let p = normalize_path(exe);
+    let parts: Vec<&str> = p.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    // Never group unrelated system tools in C:\Windows\...
+    if parts.get(1).copied() == Some("windows") {
+        return None;
+    }
+    // C:\Program Files\<App>\... or C:\Program Files (x86)\<App>\...
+    if matches!(parts.get(1).copied(), Some("program files" | "program files (x86)")) {
+        return (parts.len() >= 4).then(|| parts[..3].join("\\"));
+    }
+    // C:\Users\<User>\AppData\Local\Programs\<App>\...
+    if parts.len() >= 7 && parts[1] == "users" && parts[3] == "appdata" && parts[4] == "local" && parts[5] == "programs" {
+        return Some(parts[..7].join("\\"));
+    }
+    // C:\Users\<User>\AppData\{Local|Roaming|LocalLow}\<App>\...
+    if parts.len() >= 6 && parts[1] == "users" && parts[3] == "appdata" && matches!(parts[4], "local" | "roaming" | "locallow") {
+        let vendor = parts[5];
+        if matches!(vendor, "temp" | "microsoft" | "packages") {
+            return (parts.len() >= 7).then(|| parts[..7].join("\\"));
+        }
+        return Some(parts[..6].join("\\"));
+    }
+    // Custom install root like D:\Apps\CapCut\...\CapCut.exe -> parent folder of exe if not drive root.
+    if parts.len() >= 3 {
+        let dir = parts[..parts.len() - 1].join("\\");
+        if !is_generic_dir(&dir) {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1876,5 +2015,57 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn app_audio_matches_exact_steam_folder_and_process_tree_without_false_positives() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.apps.push(os::apps::App {
+            id: "steam".into(),
+            name: "Steam".into(),
+            target: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            place: r"C:\Program Files (x86)\Steam".into(),
+            ..Default::default()
+        });
+        st.wins.extend([
+            os::wins::Win { hwnd: 10, title: "Zen".into(), aumid: "zen".into(), exe: r"C:\Program Files\Zen Browser\zen.exe".into(), pid: 42, minimized: false, monitor: 1 },
+            os::wins::Win {
+                hwnd: 11,
+                title: "Steam".into(),
+                aumid: "steam".into(),
+                exe: r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe".into(),
+                pid: 2001,
+                minimized: false,
+                monitor: 1,
+            },
+            os::wins::Win { hwnd: 12, title: "Editor".into(), aumid: "editor".into(), exe: r"C:\Users\Ada\AppData\Local\CapCut\Apps\5.0\CapCut.exe".into(), pid: 3001, minimized: false, monitor: 1 },
+            os::wins::Win { hwnd: 13, title: "Other".into(), aumid: "other".into(), exe: r"C:\Program Files\OtherApp\other.exe".into(), pid: 4001, minimized: false, monitor: 1 },
+        ]);
+        st.tasks = vec![
+            Task { id: "pinned_closed".into(), windows: vec![], pinned: true },
+            Task { id: "zen".into(), windows: vec![10], pinned: true },
+            Task { id: "steam".into(), windows: vec![11], pinned: true },
+            Task { id: "editor".into(), windows: vec![12], pinned: false },
+            Task { id: "other".into(), windows: vec![13], pinned: false },
+        ];
+        st.sound.sessions = vec![
+            os::audio::Session { exe: r"c:\program files\zen browser\ZEN.EXE".into(), pids: vec![42], ancestors: vec![42], volume: 0.4, muted: false, playing: false },
+            os::audio::Session { exe: r"C:\Program Files\Zen Browser\zen.exe".into(), pids: vec![43], ancestors: vec![43], volume: 0.72, muted: false, playing: true },
+            os::audio::Session { exe: r"C:\Program Files (x86)\Steam\steam.exe".into(), pids: vec![2000], ancestors: vec![2000], volume: 0.85, muted: false, playing: true },
+            os::audio::Session { exe: r"C:\Users\Ada\AppData\Local\CapCut\Apps\5.0\VECore.exe".into(), pids: vec![3002], ancestors: vec![3002, 3001], volume: 0.60, muted: false, playing: true },
+        ];
+        // Closed pinned app never matches.
+        assert!(st.app_audio("pinned_closed").is_none());
+        // Exact exe match prefers playing session.
+        let (zen, _) = st.app_audio("zen").expect("zen should match");
+        assert!(zen.playing && (zen.volume - 0.72).abs() < 1e-4);
+        // Steam matches steam.exe audio even when the window is steamwebhelper.exe.
+        let (steam, steam_exes) = st.app_audio("steam").expect("steam should match");
+        assert!((steam.volume - 0.85).abs() < 1e-4);
+        assert_eq!(steam_exes.len(), 1);
+        // Multi-process video editor matches child audio worker via folder & ancestor PID.
+        let (editor, _) = st.app_audio("editor").expect("video editor child audio should match");
+        assert!((editor.volume - 0.60).abs() < 1e-4);
+        // Unrelated app in C:\Program Files does NOT false-match Zen or Steam.
+        assert!(st.app_audio("other").is_none());
     }
 }

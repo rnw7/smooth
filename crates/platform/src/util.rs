@@ -585,6 +585,80 @@ pub fn ancestry(pid: u32) -> Vec<u32> {
     }
     out
 }
+
+/// Snapshot of `pid -> (parent_pid, lowercase_exe_name)` across running processes.
+pub fn process_tree() -> std::collections::HashMap<u32, (u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return map };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let name = text(&entry.szExeFile).to_lowercase();
+                map.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    map
+}
+
+fn is_shell_boundary(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "system"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "userinit.exe"
+            | "explorer.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "runtimebroker.exe"
+            | "applicationframehost.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "wt.exe"
+            | "conhost.exe"
+            | "smooth.exe"
+    )
+}
+
+/// `pid` plus its non-system ancestor PIDs (stopping before shell/system launchers like `explorer.exe`).
+pub fn process_ancestors(pid: u32, tree: &std::collections::HashMap<u32, (u32, String)>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = pid;
+    for _ in 0..12 {
+        if cur == 0 || out.contains(&cur) {
+            break;
+        }
+        let Some((parent, name)) = tree.get(&cur) else {
+            if out.is_empty() {
+                out.push(cur);
+            }
+            break;
+        };
+        if !out.is_empty() && is_shell_boundary(name) {
+            break;
+        }
+        out.push(cur);
+        if is_shell_boundary(name) {
+            break;
+        }
+        cur = *parent;
+    }
+    out
+}
 /// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
 pub fn sha256(b: &[u8]) -> String {
     use windows::Win32::Security::Cryptography::*;

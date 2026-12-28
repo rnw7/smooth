@@ -510,6 +510,8 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub several: Several,
     pub wheel: Wheel,
+    /// Show the floating percentage pill above an app icon while scrolling its volume.
+    pub volume_pill: bool,
     pub marks: Marks,
     /// So many apps that were used lately stay at the end.
     pub recent: u8,
@@ -1155,6 +1157,7 @@ impl Default for Bar {
             middle_click_closes: false,
             several: Several::Next,
             wheel: Wheel::Nothing,
+            volume_pill: true,
             marks: Marks::Dots,
             recent: 0,
             titles: false,
